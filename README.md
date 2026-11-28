@@ -2,7 +2,9 @@
 
 Utilitaire de reconnaissance faciale pour photos
 
-[![Build Multi-OS Executables](https://github.com/ILPlais/FaceTagger/actions/workflows/build.yml/badge.svg)](https://github.com/ILPlais/FaceTagger/actions/workflows/build.yml)
+![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/ILPlais/FaceTagger/build.yml?style=for-the-badge&logo=GitHub)
+![GitHub Release](https://img.shields.io/github/v/release/ILPlais/FaceTagger?style=for-the-badge)
+![GitHub License](https://img.shields.io/github/license/ILPlais/FaceTagger?style=for-the-badge)
 
 FaceTagger parcourt un dossier de photos (sous-dossiers compris), détecte les visages, les **regroupe par personne**, reprend les noms déjà présents dans les métadonnées des photos, vous propose de **nommer les personnes inconnues**, puis **écrit les noms dans les métadonnées** des photos, où les retrouvent l'Explorateur Windows et les logiciels de photos (digiKam, Lightroom…).
 

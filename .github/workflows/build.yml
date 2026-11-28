@@ -215,9 +215,9 @@ jobs:
       if: runner.os == 'Windows'
       run: |
         pyinstaller --onefile --noconsole \
-          --icon=face_tagger.ico \
+          --icon=assets/icones/face_tagger.ico \
           --version-file=version.txt \
-          --add-data "face_tagger.ico;." \
+          --add-data "assets/icones/face_tagger.ico;." \
           --additional-hooks-dir hooks \
           face_tagger.py
       shell: bash
@@ -230,8 +230,8 @@ jobs:
       if: runner.os != 'Windows'
       run: |
         pyinstaller --onefile \
-          --icon=face_tagger.ico \
-          --add-data "face_tagger.ico:." \
+          --icon=assets/icones/face_tagger.ico \
+          --add-data "assets/icones/face_tagger.ico:." \
           --additional-hooks-dir hooks \
           face_tagger.py
       shell: bash

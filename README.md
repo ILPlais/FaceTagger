@@ -16,6 +16,7 @@ FaceTagger parcourt un dossier de photos (sous-dossiers compris), détecte les v
 - 🧩 **Nommage rapide des inconnus**, des plus fréquents aux plus rares ; renommage et fusion de groupes.
 - ☑️ **Sélection de plusieurs vignettes** (Ctrl ou Maj + clic, Ctrl + A) pour les déplacer vers une autre personne, les détacher dans un nouveau groupe ou les écarter d'un coup.
 - ✅ **Validation personne par personne** : le nom de la personne sélectionnée est écrit dans celles de ses photos où il manque encore, puis chaque photo est relue pour vérifier. La colonne « Métadonnées » indique les personnes déjà à jour.
+- 🧹 **Retrait d'un visage déjà enregistré** (cadre vert) : sa région est effacée de la photo, et son nom de `PersonInImage` et des mots-clés si aucun autre visage de la photo ne le porte ; le visage est ensuite détaché dans un nouveau groupe sans nom.
 - 🖼️ **Analyse d'un dossier entier ou de quelques photos** choisies une à une.
 - 📦 **Sauvegarde** de la version d'origine de chaque photo modifiée (`*_original`) et **restauration** en un clic.
 - ⚡ **Analyse incrémentale** : une base SQLite mémorise visages, vignettes et étiquettes ; une photo inchangée n'est ni ré-analysée ni relue.

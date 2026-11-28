@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Regroupe les visages d'une photothèque par personne et inscrit les noms dans les métadonnées des photos.
 
-Module face_tagger.py, application principale de Face Tagger :
+Module face_tagger.py, application principale de Face Tagger :
 
 	1. Parcours récursif d'un dossier de photos, ou analyse de quelques photos choisies une à une.
 	2. Détection des visages et calcul d'une empreinte par visage avec DeepFace : détecteur RetinaFace et modèle de reconnaissance ArcFace par défaut (--detector, --model), exécutés par onnxruntime (ni TensorFlow, ni GPU requis).
@@ -384,6 +384,21 @@ def merge_unique(*lists: Iterable[str]) -> list[str]:
 				seen.add(name_key(item))
 				result.append(item)
 	return result
+
+
+def without_names(names: list[str], keys: set[str]) -> list[str]:
+	"""Retire d'une liste de noms ceux dont la clé (voir `name_key`) figure dans un ensemble.
+
+	Sert à ôter des listes (`PersonInImage`, mots-clés) les noms remplacés par un renommage ou retirés d'une photo.
+
+	Args:
+		names (list[str]): Noms déjà présents dans le champ.
+		keys (set[str]): Clés des noms à retirer.
+
+	Returns:
+		list[str]: Noms conservés, dans leur ordre d'origine.
+	"""
+	return [name for name in names if name_key(name) not in keys]
 
 
 def as_list(value: object) -> list[str]:
@@ -780,15 +795,12 @@ def parse_photo_tags(entry: dict) -> PhotoTags:
 		for region in regions:
 			if not isinstance(region, dict) or str(region.get("Type", "Face")) != "Face":
 				continue
-			area = region.get("Area") or {}
-			try:
-				width, height = float(area["W"]), float(area["H"])
-				center_x, center_y = float(area["X"]), float(area["Y"])
-			except (KeyError, TypeError, ValueError):
+			box = mwg_region_box(region)
+			if box is None:
 				continue
 			tags.regions.append({
 				"name": normalize_name(region.get("Name", "")),
-				"box": (center_x - width / 2, center_y - height / 2, width, height),
+				"box": box,
 			})
 
 	# Régions Microsoft : « Rectangle » = "x, y, largeur, hauteur" (coin supérieur gauche, normalisé)
@@ -800,13 +812,12 @@ def parse_photo_tags(entry: dict) -> PhotoTags:
 		for region in regions:
 			if not isinstance(region, dict):
 				continue
-			try:
-				x, y, width, height = [float(v) for v in str(region.get("Rectangle", "")).replace(",", " ").split()]
-			except ValueError:
+			box = mp_region_box(region)
+			if box is None:
 				continue
 			tags.regions.append({
 				"name": normalize_name(region.get("PersonDisplayName", "")),
-				"box": (x, y, width, height),
+				"box": box,
 			})
 
 	tags.person_in_image = as_list(entry.get("PersonInImage"))
@@ -1442,6 +1453,117 @@ class Library:
 # Construction des métadonnées à écrire
 # ==============================================================================
 
+def mwg_region_box(region: dict) -> Optional[tuple]:
+	"""Convertit la zone d'une région MWG, dont X et Y désignent le centre, en rectangle.
+
+	Args:
+		region (dict): Région MWG, avec sa clé « `Area` » (X, Y, W, H).
+
+	Returns:
+		Optional[tuple]: Rectangle (x, y, largeur, hauteur), (x, y) étant le coin supérieur gauche ; `None` si la zone est absente ou illisible.
+	"""
+	area = region.get("Area") or {}
+	try:
+		width, height = float(area["W"]), float(area["H"])
+		return (float(area["X"]) - width / 2, float(area["Y"]) - height / 2, width, height)
+	except (KeyError, TypeError, ValueError):
+		return None
+
+
+def mp_region_box(region: dict) -> Optional[tuple]:
+	"""Convertit le rectangle d'une région Microsoft (« `Rectangle` » : "x, y, largeur, hauteur", coin supérieur gauche) en tuple.
+
+	Args:
+		region (dict): Région de `RegionInfoMP`.
+
+	Returns:
+		Optional[tuple]: Rectangle (x, y, largeur, hauteur) normalisé ; `None` s'il est absent ou illisible.
+	"""
+	try:
+		x, y, width, height = [float(v) for v in str(region.get("Rectangle", "")).replace(",", " ").split()]
+	except ValueError:
+		return None
+	return (x, y, width, height)
+
+
+def build_region_removal(
+		tags: PhotoTags,
+		items: list[tuple[str, FaceRecord]]
+	) -> tuple[dict, int, list[str]]:
+	"""Construit les structures de régions à réécrire pour retirer d'une photo des visages déjà enregistrés.
+
+	Une région est retirée si c'est un visage qui porte le nom donné et recouvre le visage d'au moins `REGION_MATCH_IOU` (la règle de `face_is_tagged`). Les régions MWG (`XMP-mwg-rs:RegionInfo`) et Microsoft (`XMP-MP:RegionInfoMP`) sont traitées toutes deux, sinon le visage resterait « marqué » par l'autre norme. ExifTool remplace une structure en entier : la liste réécrite est donc la liste existante privée des régions retirées, les autres régions (autres personnes, animaux…) et les autres clés de la structure étant conservées ; une liste vide supprime toutes les régions (vérifié avec ExifTool 13.64).
+
+	Args:
+		tags (PhotoTags): Étiquettes actuelles de la photo.
+		items (list[tuple[str, FaceRecord]]): Couples (nom enregistré, visage) à retirer de la photo.
+
+	Returns:
+		tuple[dict, int, list[str]]: Champs ExifTool à écrire (seulement les structures modifiées), nombre de régions retirées, et noms qui ne figurent plus dans aucune région de la photo (à retirer aussi des listes de noms, voir `remove_worker`).
+	"""
+	fields: dict = {}
+	removed = 0
+
+	def is_removed(name: str, box: Optional[tuple]) -> bool:
+		"""Indique si une région, d'après son nom et son rectangle, est celle de l'un des visages à retirer.
+
+		Args:
+			name (str): Nom porté par la région.
+			box (Optional[tuple]): Rectangle de la région (coin supérieur gauche), ou `None` s'il est illisible.
+
+		Returns:
+			bool: `True` si la région porte le nom d'un visage à retirer et le recouvre suffisamment.
+		"""
+		if box is None or not name.strip():
+			return False
+		return any(
+			name_key(name) == name_key(wanted) and iou(box, face.box) >= REGION_MATCH_IOU
+			for wanted, face in items
+		)
+
+	remaining: set[str] = set()      # Clés des noms encore portés par une région après le retrait
+
+	# Régions MWG : seules les régions « Face » sont concernées
+	existing = tags.region_info or {}
+	region_list = existing.get("RegionList") or []
+	if isinstance(region_list, dict):
+		region_list = [region_list]
+	kept_mwg: list = []
+	for region in region_list:
+		if isinstance(region, dict) and str(region.get("Type", "Face")) == "Face":
+			name = str(region.get("Name", ""))
+			if is_removed(name, mwg_region_box(region)):
+				removed += 1
+				continue
+			if name.strip():
+				remaining.add(name_key(name))
+		kept_mwg.append(region)
+	if len(kept_mwg) != len(region_list):
+		fields["XMP-mwg-rs:RegionInfo"] = {**existing, "RegionList": kept_mwg}
+
+	# Régions Microsoft (Galerie de photos Windows…) : structure brute lue par ExifTool
+	microsoft = tags.raw.get("RegionInfoMP")
+	if isinstance(microsoft, dict):
+		regions = microsoft.get("Regions") or []
+		if isinstance(regions, dict):
+			regions = [regions]
+		kept_mp: list = []
+		for region in regions:
+			if isinstance(region, dict):
+				name = str(region.get("PersonDisplayName", ""))
+				if is_removed(name, mp_region_box(region)):
+					removed += 1
+					continue
+				if name.strip():
+					remaining.add(name_key(name))
+			kept_mp.append(region)
+		if len(kept_mp) != len(regions):
+			fields["XMP-MP:RegionInfoMP"] = {**microsoft, "Regions": kept_mp}
+
+	gone = [name for name in merge_unique([name for name, _ in items]) if name_key(name) not in remaining]
+	return fields, removed, gone
+
+
 def build_region_info(
 		tags: PhotoTags,
 		items: list[tuple[str, FaceRecord]]
@@ -1464,28 +1586,12 @@ def build_region_info(
 		"RegionList": region_list,
 	}
 
-	def region_box(region: dict) -> Optional[tuple]:
-		"""Convertit la zone d'une région MWG, dont X et Y désignent le centre, en rectangle.
-
-		Args:
-			region (dict): Région MWG, avec sa clé « `Area` » (X, Y, W, H).
-
-		Returns:
-			Optional[tuple]: Rectangle (x, y, largeur, hauteur), (x, y) étant le coin supérieur gauche ; `None` si la zone est absente ou illisible.
-		"""
-		area = region.get("Area") or {}
-		try:
-			width, height = float(area["W"]), float(area["H"])
-			return (float(area["X"]) - width / 2, float(area["Y"]) - height / 2, width, height)
-		except (KeyError, TypeError, ValueError):
-			return None
-
 	replacements: dict[str, str] = {}
 	for name, face in items:
 		x, y, width, height = face.box
 		match: Optional[dict] = None
 		for region in region_list:
-			box = region_box(region)
+			box = mwg_region_box(region)
 			if box is not None and str(region.get("Type", "Face")) == "Face" and iou(box, face.box) >= REGION_MATCH_IOU:
 				match = region
 				break
@@ -2462,6 +2568,7 @@ class FaceTaggerApp(tk.Tk):
 		selection_label (ttk.Label): Nombre de vignettes sélectionnées.
 		select_all_button (ttk.Button): Bouton « Tout sélectionner ».
 		selection_buttons (list[ttk.Button]): Boutons qui agissent sur les vignettes sélectionnées.
+		remove_button (ttk.Button): Bouton « Retirer… » des visages sélectionnés déjà enregistrés dans les métadonnées.
 		canvas (tk.Canvas): Zone défilante des vignettes.
 		faces_frame (ttk.Frame): Cadre des vignettes, placé dans `canvas`.
 		validate_button (ttk.Button): Bouton « Valider la personne ».
@@ -2496,7 +2603,7 @@ class FaceTaggerApp(tk.Tk):
 		# les fichiers .ico (TclError) : sans icône, l'application démarre quand même, de même si le fichier est
 		# introuvable.
 		try:
-			icon_file = resource_path("face_tagger.ico")
+			icon_file = resource_path("assets/icones/face_tagger.ico")
 			self.iconbitmap(default = icon_file)
 		except tk.TclError:
 			pass
@@ -2813,7 +2920,7 @@ class FaceTaggerApp(tk.Tk):
 			self.selection_label,
 			"☑️ Nombre de vignettes sélectionnées, toutes pages confondues.\n"
 			"🖱️ Clic : sélectionner une vignette — Ctrl + clic : ajouter ou retirer — Maj + clic : sélectionner une plage.\n"
-			"⌨️ Ctrl + A : tout sélectionner — Échap : tout désélectionner — Suppr : écarter.",
+			"⌨️ Ctrl + A : tout sélectionner — Échap : tout désélectionner — Suppr : écarter — Maj + Suppr : retirer des métadonnées.",
 		)
 		# Textes des boutons sans le sélecteur de variante U+FE0F, que Tk dessine comme un large blanc
 		self.select_all_button: ttk.Button = ttk.Button(selection_bar, text = "☑ Tout sélectionner", command = self.select_all_faces)
@@ -2834,6 +2941,21 @@ class FaceTaggerApp(tk.Tk):
 			button.pack(side = "left", padx = 2)
 			ToolTip(button, tip)
 			self.selection_buttons.append(button)
+		# Actif seulement si un visage sélectionné est déjà enregistré dans sa photo (voir update_action_states)
+		self.remove_button: ttk.Button = ttk.Button(
+			selection_bar,
+			text = "🧹 Retirer…",
+			command = self.remove_selected_faces,
+			state = "disabled"
+		)
+		self.remove_button.pack(side = "left", padx = 2)
+		ToolTip(
+			self.remove_button,
+			"🧹 Retire des métadonnées de leurs photos les visages sélectionnés déjà enregistrés (cadre vert) : leur région est effacée, "
+			"et leur nom ôté de PersonInImage et des mots-clés (selon les cases « Écrire ») si aucun autre visage de la photo ne le porte (Maj + Suppr).\n"
+			"✂️ Les visages sont ensuite détachés dans un nouveau groupe sans nom, à écarter, déplacer ou nommer.\n"
+			"💡 Pour corriger un visage enregistré à tort sous ce nom.",
+		)
 
 		ttk.Label(
 			right,
@@ -2878,6 +3000,7 @@ class FaceTaggerApp(tk.Tk):
 			("<Control-A>", self.select_all_faces),      # Verrouillage des majuscules actif
 			("<Escape>", self.clear_face_selection),
 			("<Delete>", self.delete_selected_faces),
+			("<Shift-Delete>", self.remove_selected_faces),
 		):
 			self.canvas.bind(sequence, lambda event, handler = handler: (handler(), "break")[1])
 		# Clic dans le vide, entre ou sous les vignettes : tout désélectionner, comme dans l'Explorateur
@@ -3389,6 +3512,9 @@ class FaceTaggerApp(tk.Tk):
 		selected = self.selected_persons()
 		ready = not self.busy and len(selected) == 1 and bool(selected[0].name) and not selected[0].ignored
 		self.validate_button.configure(state = "normal" if ready else "disabled")
+		# « Retirer » : au moins un visage sélectionné déjà enregistré (cadre vert), hors travail en cours
+		removable = not self.busy and bool(self.removable_faces())
+		self.remove_button.configure(state = "normal" if removable else "disabled")
 
 	def tree_tooltip(self, event: tk.Event) -> Optional[str]:
 		"""Calcule l'infobulle de la liste des personnes à l'endroit survolé.
@@ -3596,6 +3722,7 @@ class FaceTaggerApp(tk.Tk):
 		return ("🟩 Cadre vert : visage déjà marqué, son nom figure dans une région de la photo.\n"
 			"🟦 Cadre bleu : visage proposé, son nom n'est pas encore écrit dans la photo.\n"
 			"✅ « Valider la personne » écrit son nom : ses cadres bleus deviennent verts.\n"
+			"🧹 « Retirer des métadonnées » (clic droit, Maj + Suppr) efface d'une photo un visage enregistré à tort.\n"
 			"🟥 Cadre rouge : photo en erreur (extension qui ne correspond pas au contenu…), son nom ne peut pas y être écrit ; double-clic pour le détail.")
 
 	def face_tagged(self, face: FaceRecord) -> bool:
@@ -3641,7 +3768,7 @@ class FaceTaggerApp(tk.Tk):
 		else:
 			state = "🟦 Proposé : son nom n'est pas encore écrit dans la photo."
 		return (photo_caption(face.photo) + f"\n{state}\n🖱️ Clic : sélectionner — Ctrl ou Maj + clic : sélection multiple\n"
-			"🖱️ Double-clic : ouvrir la photo — clic droit : déplacer, détacher ou écarter")
+			"🖱️ Double-clic : ouvrir la photo — clic droit : déplacer, détacher, écarter ou retirer des métadonnées")
 
 	def update_face_frames(self) -> None:
 		"""Redessine le cadre des vignettes de la page et le titre, sans reconstruire la page.
@@ -3660,6 +3787,7 @@ class FaceTaggerApp(tk.Tk):
 		# Les anciennes images ne sont libérées qu'une fois remplacées dans les widgets
 		self.face_images = images
 		self.update_person_title()
+		self.update_action_states()      # Un visage sélectionné a pu devenir (ou cesser d'être) enregistré
 
 	def layout_faces(self, force: bool = False) -> None:
 		"""Place les vignettes de la page en grille, selon la largeur de la zone.
@@ -3732,6 +3860,7 @@ class FaceTaggerApp(tk.Tk):
 		for button in self.selection_buttons:
 			button.configure(state = "normal" if count else "disabled")
 		self.select_all_button.configure(state = "normal" if self.sorted_faces else "disabled")
+		self.update_action_states()      # « Retirer » dépend des visages sélectionnés
 
 	def selected_face_list(self) -> list[FaceRecord]:
 		"""Liste les visages sélectionnés, dans l'ordre d'affichage.
@@ -3868,6 +3997,14 @@ class FaceTaggerApp(tk.Tk):
 		menu.add_command(
 			label = emoji(f"🗑️ Ce n'est pas un visage (écarter){suffix}"),
 			command = self.delete_selected_faces
+		)
+		# Seuls les visages déjà enregistrés (cadre vert) peuvent être retirés des métadonnées
+		removable = len(self.removable_faces())
+		menu.add_separator()
+		menu.add_command(
+			label = emoji(f"🧹 Retirer des métadonnées…{f' ({removable} visages)' if removable > 1 else ''}"),
+			command = self.remove_selected_faces,
+			state = "normal" if removable and not self.busy else "disabled"
 		)
 		menu.tk_popup(event.x_root, event.y_root)
 
@@ -4056,7 +4193,7 @@ class FaceTaggerApp(tk.Tk):
 		) -> None:
 		"""Écrit les métadonnées par lots de `EXIFTOOL_BATCH` photos (exécuté hors du thread Tk).
 
-		Les photos dont l'extension ne correspond pas au contenu sont écartées (ExifTool les refuserait) et signalées à l'interface (événement « `errors` », comme les refus d'ExifTool). Après chaque lot, les photos sont relues pour vérifier l'écriture, puis la base est mise à jour (signature, étiquettes, historique) et les étiquettes relues sont envoyées à l'interface (événement « `tags` »). Les erreurs sont écrites dans le journal, et l'événement « `done` » est envoyé dans tous les cas.
+		Les photos dont l'extension ne correspond pas au contenu sont écartées (ExifTool les refuserait) et signalées à l'interface (événement « `errors` », comme les refus d'ExifTool). Après chaque lot, les photos sont relues pour vérifier l'écriture, puis la base est mise à jour (signature, étiquettes, historique) et les étiquettes relues sont envoyées à l'interface (événement « `tags` »). Les erreurs sont écrites dans le journal, et l'événement « `done` » est envoyé dans tous les cas.
 
 		Args:
 			updates (dict[str, list[tuple[str, FaceRecord]]]): Couples (nom, visage) à écrire, par chemin de photo.
@@ -4068,20 +4205,11 @@ class FaceTaggerApp(tk.Tk):
 			photos = list(updates)
 			self.post(
 				"log",
-				f"💾 Écriture des métadonnées de {len(photos)} photo{'s' if len(photos) > 1 else ''}…"
+				f"💾 Écriture des métadonnées de {len(photos)} photo{'s' if len(photos) > 1 else ''}…"
 			)
-			problems = verified_count = backups_count = 0
+			verified_count = backups_count = 0
 			total = len(photos)
-			# Format vérifié de nouveau juste avant l'écriture : ExifTool refuse d'écrire dans une photo dont l'extension
-			# ne correspond pas au contenu, inutile de la lui confier. L'événement efface aussi les erreurs disparues
-			# (`None`) : une photo qui avait échoué lors d'une écriture précédente est ainsi retentée.
-			format_errors: dict[str, Optional[str]] = {photo: photo_format_error(photo) for photo in photos}
-			self.post("errors", format_errors)
-			for photo, error in format_errors.items():
-				if error:
-					problems += 1
-					self.post("log", f"🟥 {os.path.basename(photo)} non modifiée : {error}")
-			photos = [photo for photo in photos if not format_errors[photo]]
+			photos, problems = self.check_formats(photos)
 			for start in range(0, len(photos), EXIFTOOL_BATCH):
 				if self.cancel_event.is_set():
 					self.post("log", "⏹️ Écriture interrompue.")
@@ -4106,43 +4234,18 @@ class FaceTaggerApp(tk.Tk):
 							)
 					# Les anciens noms remplacés sont retirés des listes (sauf s'ils sont aussi voulus ailleurs)
 					removed = {name_key(old) for old in replacements} - {name_key(name) for name in names}
-
-					def kept(existing: list[str]) -> list[str]:
-						"""Retire d'une liste existante les anciens noms remplacés par un renommage.
-
-						Args:
-							existing (list[str]): Noms déjà présents dans le champ.
-
-						Returns:
-							list[str]: Noms conservés, dans leur ordre d'origine.
-						"""
-						return [name for name in existing if name_key(name) not in removed]
-
 					if write_person:
-						record["XMP-iptcExt:PersonInImage"] = merge_unique(kept(tags.person_in_image), names)
+						record["XMP-iptcExt:PersonInImage"] = merge_unique(without_names(tags.person_in_image, removed), names)
 					if write_keywords:
 						# XMP est en UTF-8 par norme. L'IPTC n'est volontairement pas modifié : son jeu de caractères
 						# n'est pas toujours déclaré et une écriture risquerait de corrompre les accents existants.
-						record["XMP-dc:Subject"] = merge_unique(kept(tags.subject), names)
-						record["XPKeywords"] = ";".join(merge_unique(kept(tags.xp_keywords), names))
+						record["XMP-dc:Subject"] = merge_unique(without_names(tags.subject, removed), names)
+						record["XPKeywords"] = ";".join(merge_unique(without_names(tags.xp_keywords, removed), names))
 					records.append(record)
 
 				# 2. Écriture par ExifTool (la 1re version de chaque photo est conservée dans *_original)
-				# Les erreurs d'ExifTool se terminent par « - <photo> » (chemin tel qu'il lui a été transmis) : elles
-				# permettent d'encadrer en rouge les vignettes de la photo refusée et d'en afficher la cause dans l'aperçu.
-				by_key: dict[str, str] = {path_key(Path(photo).as_posix()): photo for photo in batch}
-				write_errors: dict[str, Optional[str]] = {}
-				for message in self.exiftool.write_tags(records, backup):
-					if "updated" in message or "unchanged" in message:
-						self.post("log", f"✅ {message}")
-					else:
-						problems += 1
-						self.post("log", f"⚠️ {message}")
-						if message.startswith("Error") and " - " in message:
-							cause, source = message.rsplit(" - ", 1)
-							photo = by_key.get(path_key(source.strip()))
-							if photo is not None:
-								write_errors[photo] = f"ExifTool a refusé l'écriture : {cause.removeprefix('Error:').strip()}."
+				failures, write_errors = self.run_write_batch(records, batch, backup)
+				problems += failures
 
 				# 3. Relecture : vérification des noms, puis mise à jour de la base
 				entries = self.exiftool.read_tags(batch)
@@ -4156,34 +4259,17 @@ class FaceTaggerApp(tk.Tk):
 						continue
 					names = merge_unique([name for name, _ in updates[photo]])
 					tags = parse_photo_tags(entry)
-					if check_written(tags, names, write_regions, write_person, write_keywords):
-						verified = True
+					verified = check_written(tags, names, write_regions, write_person, write_keywords)
+					if verified:
 						verified_count += 1
 						write_errors[photo] = None      # Noms bien écrits : la photo n'est plus en erreur
 					else:
-						verified = False
 						problems += 1
 						self.post(
 							"log",
 							f"⚠️ Noms attendus absents après écriture : {os.path.basename(photo)} (conflit avec une étiquette existante ?)"
 						)
-					try:
-						# La taille du fichier a changé mais pas ses pixels : on met la signature à jour
-						# et les visages mémorisés restent valables.
-						stat = os.stat(photo)
-						self.database.update_signature(photo, stat.st_mtime_ns, stat.st_size)
-					except OSError:
-						pass
-					backup_path = photo + restore_originals.BACKUP_SUFFIX
-					has_backup = os.path.exists(backup_path)
-					backups_count += int(has_backup)
-					self.database.record_modification(
-						photo,
-						names,
-						fields,
-						verified,
-						backup_path if has_backup else None
-					)
+					backups_count += int(self.store_written(photo, names, fields, verified))
 					fresh[photo] = entry
 					new_tags[photo] = tags
 				self.database.store_tags(fresh)
@@ -4191,23 +4277,288 @@ class FaceTaggerApp(tk.Tk):
 				if write_errors:
 					self.post("errors", write_errors)
 
-			self.post(
-				"progress",
-				total,
-				total,
-				f"✅ Écriture terminée ({problems} avertissement{'s' if problems > 1 else ''})."
-			)
-			self.post(
-				"log",
-				f"🎉 Terminé : {verified_count}/{total} photo{'s' if verified_count > 1 else ''} vérifiée{'s' if verified_count > 1 else ''} après relecture, {problems} avertissement{'s' if problems > 1 else ''}."
-			)
-			if backups_count:
-				self.post(
-					"log",
-					f"📦 {backups_count} sauvegarde{'s' if backups_count > 1 else ''} *_original disponible{'s' if backups_count > 1 else ''} — bouton « Restaurer les sauvegardes » ou restore_originals.py."
-				)
+			self.post_summary(total, verified_count, problems, backups_count, "Écriture terminée")
 		except Exception as error:
 			self.post("log", f"❌ Erreur pendant l'écriture : {error}")
+		finally:
+			self.post("done")
+
+	def check_formats(self, photos: list[str]) -> tuple[list[str], int]:
+		"""Écarte les photos dont l'extension ne correspond pas au contenu, juste avant de les confier à ExifTool (exécuté hors du thread Tk).
+
+		ExifTool refuse d'écrire dans ces photos (« Not a valid JPG (looks more like a PNG) ») : inutile de les lui confier. Le format est vérifié de nouveau à chaque écriture, et l'événement « `errors` » efface aussi les erreurs disparues (`None`) : une photo qui avait échoué lors d'une écriture précédente est ainsi retentée.
+
+		Args:
+			photos (list[str]): Photos à modifier.
+
+		Returns:
+			tuple[list[str], int]: Photos qui peuvent être confiées à ExifTool, dans leur ordre, et nombre de photos écartées.
+		"""
+		format_errors: dict[str, Optional[str]] = {photo: photo_format_error(photo) for photo in photos}
+		self.post("errors", format_errors)
+		for photo, error in format_errors.items():
+			if error:
+				self.post("log", f"🟥 {os.path.basename(photo)} non modifiée : {error}")
+		valid = [photo for photo in photos if not format_errors[photo]]
+		return valid, len(photos) - len(valid)
+
+	def run_write_batch(
+			self,
+			records: list[dict],
+			batch: list[str],
+			backup: bool
+		) -> tuple[int, dict[str, Optional[str]]]:
+		"""Confie un lot d'enregistrements à ExifTool et reporte ses messages dans le journal (exécuté hors du thread Tk).
+
+		Les erreurs d'ExifTool se terminent par « - <photo> » (chemin tel qu'il lui a été transmis) : elles permettent d'encadrer en rouge les vignettes de la photo refusée et d'en afficher la cause dans l'aperçu.
+
+		Args:
+			records (list[dict]): Enregistrements à écrire, un par photo (voir `ExifTool.write_tags`).
+			batch (list[str]): Photos du lot, pour retrouver celle que désigne un message d'erreur.
+			backup (bool): `True` pour conserver une sauvegarde `*_original` de chaque photo.
+
+		Returns:
+			tuple[int, dict[str, Optional[str]]]: Nombre d'avertissements et d'erreurs d'ExifTool, et description de l'erreur de chaque photo refusée, par chemin.
+		"""
+		by_key: dict[str, str] = {path_key(Path(photo).as_posix()): photo for photo in batch}
+		write_errors: dict[str, Optional[str]] = {}
+		problems = 0
+		for message in self.exiftool.write_tags(records, backup):
+			if "updated" in message or "unchanged" in message:
+				self.post("log", f"✅ {message}")
+			else:
+				problems += 1
+				self.post("log", f"⚠️ {message}")
+				if message.startswith("Error") and " - " in message:
+					cause, source = message.rsplit(" - ", 1)
+					photo = by_key.get(path_key(source.strip()))
+					if photo is not None:
+						write_errors[photo] = f"ExifTool a refusé l'écriture : {cause.removeprefix('Error:').strip()}."
+		return problems, write_errors
+
+	def store_written(self, photo: str, names: list[str], fields: list[str], verified: bool) -> bool:
+		"""Met la base à jour après une modification des métadonnées d'une photo : signature et historique (exécuté hors du thread Tk).
+
+		Args:
+			photo (str): Chemin de la photo modifiée.
+			names (list[str]): Noms écrits dans la photo, ou retirés.
+			fields (list[str]): Champs modifiés (voir `Database.record_modification`).
+			verified (bool): `True` si la relecture a confirmé la modification.
+
+		Returns:
+			bool: `True` si une sauvegarde `*_original` de la photo existe.
+		"""
+		try:
+			# La taille du fichier a changé mais pas ses pixels : on met la signature à jour
+			# et les visages mémorisés restent valables.
+			stat = os.stat(photo)
+			self.database.update_signature(photo, stat.st_mtime_ns, stat.st_size)
+		except OSError:
+			pass
+		backup_path = photo + restore_originals.BACKUP_SUFFIX
+		has_backup = os.path.exists(backup_path)
+		self.database.record_modification(
+			photo,
+			names,
+			fields,
+			verified,
+			backup_path if has_backup else None
+		)
+		return has_backup
+
+	def post_summary(self, total: int, verified_count: int, problems: int, backups_count: int, title: str) -> None:
+		"""Envoie au journal et à la barre d'état le bilan d'une écriture ou d'un retrait (exécuté hors du thread Tk).
+
+		Args:
+			total (int): Nombre de photos à modifier.
+			verified_count (int): Nombre de photos dont la relecture a confirmé la modification.
+			problems (int): Nombre d'avertissements et d'erreurs.
+			backups_count (int): Nombre de photos qui ont une sauvegarde `*_original`.
+			title (str): Début du texte de la barre d'état (« Écriture terminée »…).
+		"""
+		self.post(
+			"progress",
+			total,
+			total,
+			f"✅ {title} ({problems} avertissement{'s' if problems > 1 else ''})."
+		)
+		self.post(
+			"log",
+			f"🎉 Terminé : {verified_count}/{total} photo{'s' if verified_count > 1 else ''} vérifiée{'s' if verified_count > 1 else ''} après relecture, {problems} avertissement{'s' if problems > 1 else ''}."
+		)
+		if backups_count:
+			self.post(
+				"log",
+				f"📦 {backups_count} sauvegarde{'s' if backups_count > 1 else ''} *_original disponible{'s' if backups_count > 1 else ''} — bouton « Restaurer les sauvegardes » ou restore_originals.py."
+			)
+
+	# ---------- Retrait de visages déjà enregistrés dans les métadonnées ----------
+
+	def removable_faces(self) -> list[FaceRecord]:
+		"""Liste les visages sélectionnés qui sont déjà enregistrés dans leur photo (cadre vert), les seuls qu'on puisse en retirer.
+
+		Returns:
+			list[FaceRecord]: Visages sélectionnés déjà marqués, dans l'ordre d'affichage.
+		"""
+		return [face for face in self.selected_face_list() if self.face_tagged(face)]
+
+	def remove_selected_faces(self) -> None:
+		"""Retire des métadonnées de leurs photos les visages sélectionnés déjà enregistrés (cadre vert), puis les détache de la personne.
+
+		La région de chaque visage est effacée (normes MWG et Microsoft), quelles que soient les cases « Écrire » : c'est elle qui enregistre le visage. Le nom est aussi retiré de `PersonInImage` et des mots-clés, selon les cases cochées, si aucune autre région de la photo ne le porte plus. Les visages sont ensuite réunis dans un nouveau groupe sans nom, qui n'est jamais écrit : restés dans la personne, ils redeviendraient « proposés » et sa prochaine validation y réécrirait aussitôt son nom.
+		"""
+		if self.busy:
+			return
+		person = self.current_person
+		faces = self.removable_faces()
+		if person is None or not person.name or not faces:
+			messagebox.showinfo(
+				emoji("🧹 Retirer des métadonnées"),
+				"Aucun des visages sélectionnés n'est enregistré dans les métadonnées (cadre vert) : il n'y a rien à retirer."
+			)
+			return
+		if not self.exiftool.available:
+			messagebox.showerror(
+				emoji("❌ ExifTool manquant"),
+				"Installez ExifTool pour modifier les métadonnées."
+			)
+			return
+		name = person.name
+		count = len(faces)
+		photos = {face.photo for face in faces}
+		lists = [label for flag, label in ((self.write_person_var.get(), "de PersonInImage"), (self.write_keywords_var.get(), "des mots-clés")) if flag]
+		lists_note = f", et le nom retiré {' et '.join(lists)} si aucun autre visage de la photo ne le porte" if lists else ""
+		if not messagebox.askyesno(
+			emoji("🧹 Retirer des métadonnées"),
+			emoji(f"Retirer « {name} » de {count} visage{'s' if count > 1 else ''} dans {len(photos)} photo{'s' if len(photos) > 1 else ''} ?\n"
+				f"La région de chaque visage sera effacée{lists_note}. "
+				f"{'Les visages seront ensuite détachés' if count > 1 else 'Le visage sera ensuite détaché'} dans un nouveau groupe sans nom.{self.backup_note()}"),
+		):
+			return
+		removals: dict[str, list[tuple[str, FaceRecord]]] = {}
+		for face in faces:
+			removals.setdefault(face.photo, []).append((name, face))
+		detached = self.library.new_person()
+		for face in faces:
+			# Sans cela, un nouveau regroupement rattacherait le visage à son ancien nom (lu à l'analyse)
+			face.label = None
+			self.library.move_face(face, detached)
+		self.log(f"🧹 {count} visage{'s' if count > 1 else ''} retiré{'s' if count > 1 else ''} de « {name} » et détaché{'s' if count > 1 else ''} dans « {detached.display_name} »")
+		self.after_faces_changed(person, fallback = detached)
+		# Les cases sont lues ici, dans le thread de l'interface : le thread de travail ne touche jamais Tk
+		remove_options = (self.write_person_var.get(), self.write_keywords_var.get(), self.backup_var.get())
+		self.cancel_event.clear()
+		self.set_busy(True)
+		self.worker = threading.Thread(
+			target = self.remove_worker,
+			args = (removals, remove_options),
+			daemon = True
+		)
+		self.worker.start()
+
+	def remove_worker(
+			self,
+			removals: dict[str, list[tuple[str, FaceRecord]]],
+			remove_options: tuple
+		) -> None:
+		"""Retire des métadonnées les visages donnés, par lots de `EXIFTOOL_BATCH` photos (exécuté hors du thread Tk).
+
+		Mêmes étapes que `write_worker` : contrôle du format, écriture par ExifTool, relecture et vérification (plus aucune région ne marque ces visages, les noms retirés ont quitté les listes modifiées), mise à jour de la base (l'historique note les champs « `removed:…` ») et événements « `tags` », « `errors` » et « `done` ».
+
+		Args:
+			removals (dict[str, list[tuple[str, FaceRecord]]]): Couples (nom enregistré, visage) à retirer, par chemin de photo.
+			remove_options (tuple): Trois booléens : retirer aussi le nom de `PersonInImage`, retirer aussi le nom des mots-clés, conserver une sauvegarde `*_original`.
+		"""
+		remove_person, remove_keywords, backup = remove_options
+		try:
+			photos = list(removals)
+			total = len(photos)
+			self.post(
+				"log",
+				f"🧹 Retrait de visages des métadonnées de {total} photo{'s' if total > 1 else ''}…"
+			)
+			verified_count = backups_count = 0
+			photos, problems = self.check_formats(photos)
+			for start in range(0, len(photos), EXIFTOOL_BATCH):
+				if self.cancel_event.is_set():
+					self.post("log", "⏹️ Retrait interrompu.")
+					break
+				batch = photos[start:start + EXIFTOOL_BATCH]
+				self.post("progress", start, len(photos), f"🧹 Retrait {start}/{len(photos)}…")
+
+				# 1. Un enregistrement par photo : régions privées des visages retirés, listes privées des noms disparus
+				records: list[dict] = []
+				changed: dict[str, tuple[set[str], list[str]]] = {}      # Photo → (clés des noms retirés des listes, champs modifiés)
+				for photo in batch:
+					tags = self.library.photo_tags.get(photo, PhotoTags())
+					region_fields, removed, gone = build_region_removal(tags, removals[photo])
+					if not removed:
+						# Les étiquettes ont changé depuis leur lecture (photo modifiée par un autre logiciel ?)
+						problems += 1
+						self.post("log", f"⚠️ {os.path.basename(photo)} : aucune région à retirer, photo non modifiée.")
+						continue
+					record: dict = {"SourceFile": Path(photo).as_posix(), **region_fields}
+					fields = ["removed:regions"]
+					gone_keys = {name_key(name) for name in gone}
+					# Un nom porté par un autre visage de la photo reste dans les listes : seuls les noms disparus en sortent
+					if remove_person and without_names(tags.person_in_image, gone_keys) != tags.person_in_image:
+						record["XMP-iptcExt:PersonInImage"] = without_names(tags.person_in_image, gone_keys)
+						fields.append("removed:PersonInImage")
+					if remove_keywords and (without_names(tags.subject, gone_keys) != tags.subject
+							or without_names(tags.xp_keywords, gone_keys) != tags.xp_keywords):
+						# Comme à l'écriture, l'IPTC n'est volontairement pas modifié (jeu de caractères pas toujours déclaré)
+						record["XMP-dc:Subject"] = without_names(tags.subject, gone_keys)
+						record["XPKeywords"] = ";".join(without_names(tags.xp_keywords, gone_keys))
+						fields.append("removed:keywords")
+					records.append(record)
+					changed[photo] = (gone_keys, fields)
+					names = merge_unique([name for name, _ in removals[photo]])
+					self.post(
+						"log",
+						f"🧹 {os.path.basename(photo)} : « {', '.join(names)} » retiré ({removed} région{'s' if removed > 1 else ''})"
+					)
+				if not records:
+					continue
+
+				# 2. Écriture par ExifTool (la 1re version de chaque photo est conservée dans *_original)
+				written = list(changed)
+				failures, write_errors = self.run_write_batch(records, written, backup)
+				problems += failures
+
+				# 3. Relecture : vérification du retrait, puis mise à jour de la base
+				entries = self.exiftool.read_tags(written)
+				fresh: dict[str, dict] = {}
+				new_tags: dict[str, PhotoTags] = {}
+				for photo, (gone_keys, fields) in changed.items():
+					entry = entries.get(path_key(photo))
+					if entry is None:
+						problems += 1
+						self.post("log", f"⚠️ Relecture impossible : {os.path.basename(photo)}")
+						continue
+					tags = parse_photo_tags(entry)
+					verified = not any(face_is_tagged(face, name, tags) for name, face in removals[photo])
+					if "removed:PersonInImage" in fields:
+						verified = verified and not any(name_key(name) in gone_keys for name in tags.person_in_image)
+					if "removed:keywords" in fields:
+						verified = verified and not any(name_key(name) in gone_keys for name in tags.subject)
+					if verified:
+						verified_count += 1
+						write_errors[photo] = None      # Retrait confirmé : la photo n'est plus en erreur
+					else:
+						problems += 1
+						self.post("log", f"⚠️ Visage encore enregistré après écriture : {os.path.basename(photo)}")
+					names = merge_unique([name for name, _ in removals[photo]])
+					backups_count += int(self.store_written(photo, names, fields, verified))
+					fresh[photo] = entry
+					new_tags[photo] = tags
+				self.database.store_tags(fresh)
+				self.post("tags", new_tags)
+				if write_errors:
+					self.post("errors", write_errors)
+
+			self.post_summary(total, verified_count, problems, backups_count, "Retrait terminé")
+		except Exception as error:
+			self.post("log", f"❌ Erreur pendant le retrait : {error}")
 		finally:
 			self.post("done")
 

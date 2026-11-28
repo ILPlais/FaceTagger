@@ -390,7 +390,7 @@ class Database:
 		Args:
 			photo (str): Chemin de la photo modifiée.
 			names (list[str]): Noms écrits dans la photo.
-			fields (list[str]): Champs écrits (« `regions` », « `PersonInImage` », « `keywords` »).
+			fields (list[str]): Champs écrits (« `regions` », « `PersonInImage` », « `keywords` »), ou dont les noms ont été retirés (mêmes noms préfixés par « `removed:` »).
 			verified (bool): `True` si la relecture a confirmé la présence des noms.
 			backup_path (Optional[str]): Chemin de la sauvegarde `*_original`, ou `None` s'il n'y en a pas.
 		"""

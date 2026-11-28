@@ -133,6 +133,7 @@ ICON_CACHE_SIZE: int = 4000       # Nombre maximal d'icônes de la liste des per
 TOOLTIP_DELAY: int = 500          # Délai (en millisecondes) avant l'apparition d'une infobulle, celui de Windows
 TOOLTIP_WIDTH: int = 380          # Largeur maximale (en pixels, écran à 100 %) du texte d'une infobulle
 REGION_MATCH_IOU: float = 0.15    # Recouvrement minimal entre un visage détecté et une région existante
+ASSIGNMENT_MATCH_IOU: float = 0.50  # Recouvrement minimal pour retrouver un visage déplacé ou détaché après la ré-analyse de sa photo
 EXIFTOOL_BATCH: int = 25          # Nombre de photos modifiées par appel à ExifTool
 
 # Polices d'emojis en couleur essayées pour dessiner un emoji dans une image (voir emoji_image), avec la taille de rendu.
@@ -287,7 +288,7 @@ def set_windows_app_id() -> None:
 def enable_dpi_awareness() -> None:
 	"""Déclare à Windows que l'application gère elle-même les écrans à haute résolution (125 %, 150 %…).
 
-	Sans cette déclaration, Windows dessine la fenêtre en 96 ppp puis l'agrandit comme une image : textes et vignettes sont flous. Une fois déclarée, Tk mesure la vraie résolution et agrandit seul les polices ; les tailles exprimées en pixels sont agrandies par scaled(). Le mode « système » est préféré au mode « par écran » : Tk ne sait pas se redimensionner quand la fenêtre passe sur un écran d'une autre résolution, c'est alors Windows qui s'en charge. Doit être appelée avant la création de la première fenêtre.
+	Sans cette déclaration, Windows dessine la fenêtre en 96 ppp puis l'agrandit comme une image : textes et vignettes sont flous. Une fois déclarée, Tk mesure la vraie résolution et agrandit seul les polices ; les tailles exprimées en pixels sont agrandies par `scaled()`. Le mode « système » est préféré au mode « par écran » : Tk ne sait pas se redimensionner quand la fenêtre passe sur un écran d'une autre résolution, c'est alors Windows qui s'en charge. Doit être appelée avant la création de la première fenêtre.
 	"""
 	if sys.platform != "win32":
 		return
@@ -308,7 +309,7 @@ def windows_prefers_dark() -> bool:
 	Le réglage (Paramètres > Personnalisation > Couleurs) est lu dans la valeur `AppsUseLightTheme` du registre.
 
 	Returns:
-		bool: `True` en mode sombre ; False en mode clair, hors de Windows, ou si la valeur est absente (Windows antérieur à 10).
+		bool: `True` en mode sombre ; `False` en mode clair, hors de Windows, ou si la valeur est absente (Windows antérieur à 10).
 	"""
 	if sys.platform != "win32":
 		return False
@@ -1064,6 +1065,8 @@ class FaceRecord:
 		label (Optional[str]): Nom issu d'une région déjà étiquetée dans la photo, ou `None`.
 		person (Optional[Person]): Personne à laquelle le visage est rattaché, ou `None`.
 		deleted (bool): `True` si l'utilisateur l'a écarté (faux positif).
+		assigned_name (Optional[str]): Nom de la personne vers laquelle l'utilisateur a déplacé le visage, ou `None`. Mémorisé en base, il l'emporte sur `label` et sur la ressemblance à chaque regroupement.
+		assigned_group (Optional[int]): Numéro du groupe sans nom dans lequel l'utilisateur a détaché le visage, ou `None`. Mémorisé en base comme `assigned_name`.
 	"""
 	photo: str
 	box: tuple[float, float, float, float]       # x, y, largeur, hauteur normalisés (image redressée)
@@ -1073,6 +1076,25 @@ class FaceRecord:
 	label: Optional[str] = None                  # Nom issu d'une région déjà étiquetée dans la photo
 	person: Optional["Person"] = None
 	deleted: bool = False                        # Faux positif écarté par l'utilisateur
+	assigned_name: Optional[str] = None          # Déplacé par l'utilisateur vers cette personne (mémorisé en base)
+	assigned_group: Optional[int] = None         # Détaché par l'utilisateur dans ce groupe sans nom (mémorisé en base)
+
+	@property
+	def assigned(self) -> bool:
+		"""bool: `True` si l'utilisateur a déplacé ou détaché le visage (choix mémorisé en base)."""
+		return self.assigned_name is not None or self.assigned_group is not None
+
+	@property
+	def assignment_key(self) -> Optional[str]:
+		"""Optional[str]: Clé de la personne ou du groupe choisi par l'utilisateur, ou `None` si le visage n'a été ni déplacé ni détaché.
+
+		Un visage déplacé a pour clé celle du nom (`name_key`) : il rejoint la personne qui porte ce nom. La clé d'un groupe détaché commence par un caractère nul, qu'aucune clé de nom ne peut contenir.
+		"""
+		if self.assigned_name is not None:
+			return name_key(self.assigned_name)
+		if self.assigned_group is not None:
+			return f"\0groupe:{self.assigned_group}"
+		return None
 
 
 @dataclass(eq = False)
@@ -1255,12 +1277,61 @@ class Library:
 			unmatched += len(regions) - len(used_regions)
 		return unmatched
 
+	# ---------- Choix manuels mémorisés en base ----------
+
+	def apply_assignments(self, rows: list[tuple]) -> list[tuple[int, int, tuple]]:
+		"""Reporte sur les visages les choix manuels lus en base (visages déplacés ou détachés par l'utilisateur).
+
+		Un choix est d'abord retrouvé par l'identifiant de son visage. Si la photo a été ré-analysée depuis (photo modifiée par un autre logiciel, autre modèle ou autres réglages de détection), ses visages ont reçu de nouveaux identifiants : le choix est alors donné au visage de la même photo qui recouvre le mieux sa position mémorisée, si leur IoU atteint `ASSIGNMENT_MATCH_IOU` (appariement glouton, un visage par choix). Un choix dont le visage n'est plus détecté est laissé de côté.
+
+		Args:
+			rows (list[tuple]): Choix lus par `Database.assignments` : identifiant du visage, photo, x, y, largeur, hauteur, nom (`Optional[str]`) et groupe (`Optional[int]`).
+
+		Returns:
+			list[tuple[int, int, tuple]]: Choix retrouvés par leur position, à rattacher en base à leur nouveau visage (voir `Database.rebind_assignments`) : ancien identifiant, nouvel identifiant et nouvelle position.
+		"""
+		by_id: dict[int, FaceRecord] = {face.face_id: face for face in self.faces}
+		orphans: dict[str, list[tuple]] = {}
+		for row in rows:
+			face = by_id.get(row[0])
+			if face is not None:
+				face.assigned_name, face.assigned_group = row[6], row[7]
+			else:
+				orphans.setdefault(row[1], []).append(row)
+		if not orphans:
+			return []
+		by_photo: dict[str, list[FaceRecord]] = {}
+		for face in self.faces:
+			if face.photo in orphans:
+				by_photo.setdefault(face.photo, []).append(face)
+		rebinds: list[tuple[int, int, tuple]] = []
+		for photo, items in orphans.items():
+			# Seuls les visages qui n'ont pas déjà leur propre choix peuvent recevoir un choix orphelin
+			free = [face for face in by_photo.get(photo, []) if not face.assigned]
+			candidates = sorted(
+				((iou(face.box, tuple(row[2:6])), f, r) for f, face in enumerate(free) for r, row in enumerate(items)),
+				key = lambda candidate: -candidate[0],
+			)
+			used_faces: set[int] = set()
+			used_rows: set[int] = set()
+			for overlap, f, r in candidates:
+				if overlap < ASSIGNMENT_MATCH_IOU:
+					break
+				if f in used_faces or r in used_rows:
+					continue
+				face, row = free[f], items[r]
+				face.assigned_name, face.assigned_group = row[6], row[7]
+				rebinds.append((row[0], face.face_id, face.box))
+				used_faces.add(f)
+				used_rows.add(r)
+		return rebinds
+
 	# ---------- Regroupement ----------
 
 	def rebuild(self, threshold: float, use_keywords: bool) -> None:
-		"""Regroupe les visages en personnes, puis les nomme d'après les étiquettes existantes.
+		"""Regroupe les visages en personnes, puis les nomme d'après les choix de l'utilisateur et les étiquettes existantes.
 
-		Les personnes précédentes sont remplacées : les noms saisis et les fusions manuelles sont perdus. Les visages écartés ne sont pas regroupés.
+		Les personnes précédentes sont remplacées : les noms saisis et les fusions manuelles sont perdus. Les visages écartés ne sont pas regroupés. Les visages déplacés ou détachés par l'utilisateur (`FaceRecord.assigned_name`, `FaceRecord.assigned_group`) ne prennent pas part au regroupement par ressemblance : ils sont rattachés ensuite à la personne qui porte leur nom, ou à leur groupe. Sinon, leurs empreintes attireraient d'autres visages, et un groupe détaché récupérerait aussitôt les visages de la personne dont on l'a séparé (constaté sur des empreintes synthétiques).
 
 		Args:
 			threshold (float): Seuil de similarité cosinus (voir `cluster_faces`).
@@ -1269,20 +1340,34 @@ class Library:
 		self.persons.clear()
 		self._next_id = 1
 		active = [face for face in self.faces if not face.deleted]
-		if not active:
-			return
-		embeddings = np.stack([face.embedding for face in active])
-		label_keys = [name_key(face.label) if face.label else None for face in active]
-		clusters = cluster_faces(embeddings, label_keys, [face.score for face in active], threshold)
-		for indexes in clusters:
-			person = self.new_person()
-			for i in indexes:
-				active[i].person = person
-				person.faces.append(active[i])
-			# Nom issu des régions étiquetées : l'orthographe la plus fréquente l'emporte
-			spellings = Counter(face.label for face in person.faces if face.label)
-			if spellings:
-				person.name, person.source = spellings.most_common(1)[0][0], "tag"
+		free = [face for face in active if not face.assigned]
+		if free:
+			embeddings = np.stack([face.embedding for face in free])
+			label_keys = [name_key(face.label) if face.label else None for face in free]
+			clusters = cluster_faces(embeddings, label_keys, [face.score for face in free], threshold)
+			for indexes in clusters:
+				person = self.new_person()
+				for i in indexes:
+					free[i].person = person
+					person.faces.append(free[i])
+				# Nom issu des régions étiquetées : l'orthographe la plus fréquente l'emporte
+				spellings = Counter(face.label for face in person.faces if face.label)
+				if spellings:
+					person.name, person.source = spellings.most_common(1)[0][0], "tag"
+		# Visages déplacés ou détachés : rattachés sans tenir compte de la ressemblance ni de leur étiquette, que
+		# l'utilisateur a justement contredite. Un nom déjà porté (étiquettes) réunit le visage à cette personne ;
+		# sinon une personne est créée pour le nom, ou pour le groupe détaché.
+		by_key: dict[str, Person] = {name_key(person.name): person for person in self.persons.values() if person.name}
+		for face in active:
+			key = face.assignment_key
+			if key is None:
+				continue
+			person = by_key.get(key)
+			if person is None:
+				person = self.new_person(face.assigned_name, "manual" if face.assigned_name else "")
+				by_key[key] = person
+			face.person = person
+			person.faces.append(face)
 		self._name_from_weak_tags(use_keywords)
 
 	def _name_from_weak_tags(self, use_keywords: bool) -> None:
@@ -2492,6 +2577,7 @@ class UnknownNamesDialog(tk.Toplevel):
 			self.bell()
 			return
 		merged = self.app.library.rename(self.person, name)
+		self.app.remember_person(merged)
 		if merged is not self.person:
 			self.app.log(f"🔗 Groupe fusionné avec « {merged.name} »")
 		else:
@@ -2786,7 +2872,8 @@ class FaceTaggerApp(tk.Tk):
 		ToolTip(
 			self.regroup_button,
 			"🔄 Refait le regroupement avec le seuil et l'option ci-contre, sans ré-analyser les photos.\n"
-			"⚠️ Les modifications manuelles (noms saisis, fusions, visages déplacés, personnes ignorées) sont perdues ; les noms lus dans les photos sont retrouvés.",
+			"⚠️ Les modifications manuelles (noms saisis, fusions, personnes ignorées) sont perdues ; les noms lus dans les photos sont retrouvés.\n"
+			"💾 Les visages déplacés ou détachés retrouvent leur personne ou leur groupe : ce choix est mémorisé dans la base.",
 		)
 
 		# --- Zone centrale : personnes à gauche, visages de la personne choisie à droite ---
@@ -2930,9 +3017,11 @@ class FaceTaggerApp(tk.Tk):
 		for text, command, tip in (
 			("↪ Déplacer…", self.move_selected_faces,
 				"↪️ Déplace les visages sélectionnés vers une personne, existante ou nouvelle, choisie par son nom.\n"
-				"💡 Pour corriger d'un coup les visages attribués à tort à cette personne."),
+				"💡 Pour corriger d'un coup les visages attribués à tort à cette personne.\n"
+				"💾 Mémorisé dans la base : le visage reste dans cette personne au redémarrage, comme après « Regrouper à nouveau »."),
 			("✂ Détacher", self.detach_selected_faces,
-				"✂️ Réunit les visages sélectionnés dans un nouveau groupe, sans nom, à nommer ensuite."),
+				"✂️ Réunit les visages sélectionnés dans un nouveau groupe, sans nom, à nommer ensuite.\n"
+				"💾 Mémorisé dans la base : le groupe (et le nom qu'on lui donne) est retrouvé au redémarrage, comme après « Regrouper à nouveau »."),
 			("🗑 Écarter", self.delete_selected_faces,
 				"🗑️ Écarte les visages sélectionnés (ce ne sont pas des visages) : ils ne sont plus affichés ni écrits dans les métadonnées (touche Suppr).\n"
 				"💡 Une nouvelle analyse les fait réapparaître."),
@@ -3392,6 +3481,14 @@ class FaceTaggerApp(tk.Tk):
 				if unmatched:
 					self.post("log", f"ℹ️ {unmatched} région{'s' if unmatched > 1 else ''} nommée{'s' if unmatched > 1 else ''} sans visage détecté correspondant.")
 
+			# Visages déplacés ou détachés lors des séances précédentes : ces choix passent avant la ressemblance
+			rebinds = library.apply_assignments(self.database.assignments({face.photo for face in library.faces}))
+			if rebinds:
+				self.database.rebind_assignments(rebinds)
+			chosen = sum(1 for face in library.faces if face.assigned)
+			if chosen:
+				self.post("log", f"📌 {chosen} visage{'s' if chosen > 1 else ''} déplacé{'s' if chosen > 1 else ''} ou détaché{'s' if chosen > 1 else ''} à la main, repris depuis la base.")
+
 			library.rebuild(threshold, use_keywords)
 			named = sum(1 for person in library.persons.values() if person.name)
 			self.post("log", f"👥 {len(library.persons)} personne{'s' if len(library.persons) > 1 else ''} regroupée{'s' if len(library.persons) > 1 else ''}, dont {named} nommée{'s' if named > 1 else ''} automatiquement.")
@@ -3408,7 +3505,7 @@ class FaceTaggerApp(tk.Tk):
 			return
 		if not messagebox.askyesno(
 			emoji("🔄 Regrouper"),
-			"Le regroupement sera refait : les noms saisis et les fusions manuelles seront perdus. Continuer ?",
+			"Le regroupement sera refait : les noms saisis et les fusions manuelles seront perdus (les visages déplacés ou détachés restent à leur place). Continuer ?",
 		):
 			return
 		self.library.rebuild(float(self.threshold_var.get()), self.keywords_var.get())
@@ -3896,6 +3993,65 @@ class FaceTaggerApp(tk.Tk):
 			select = []
 		self.refresh_persons(select = select)
 
+	# ---------- Choix manuels mémorisés en base ----------
+
+	def remember_faces(self, faces: list[FaceRecord]) -> None:
+		"""Enregistre en base le choix manuel de chaque visage (`assigned_name`, `assigned_group`), pour le retrouver aux analyses suivantes.
+
+		Sans cela, un déplacement ou un détachement serait perdu à la fermeture de l'application, ou au prochain regroupement. Une erreur de la base est signalée dans le journal sans annuler le choix, qui reste valable jusqu'à la fermeture.
+
+		Args:
+			faces (list[FaceRecord]): Visages dont le choix vient de changer.
+		"""
+		if not faces:
+			return
+		try:
+			self.database.store_assignments([
+				(face.face_id, face.photo, face.box, face.assigned_name, face.assigned_group) for face in faces
+			])
+		except Exception as error:
+			self.log(f"⚠️ Choix non enregistré dans la base (il sera perdu à la fermeture) : {error}")
+
+	def remember_person(self, person: Person) -> None:
+		"""Aligne sur une personne renommée ou fusionnée le choix manuel de ses visages déplacés ou détachés, puis l'enregistre.
+
+		Un groupe détaché puis nommé garde ainsi son nom au redémarrage. Les visages regroupés par ressemblance, eux, ne sont pas enregistrés : le renommage et la fusion de personnes ne sont toujours mémorisés que par l'écriture des métadonnées.
+
+		Args:
+			person (Person): Personne qui vient d'être renommée ou qui a reçu les visages d'une fusion.
+		"""
+		faces = [face for face in person.faces if face.assigned]
+		if not faces:
+			return
+		if person.name:
+			name: Optional[str] = person.name
+			group: Optional[int] = None
+		else:
+			# Groupe sans nom issu de la fusion de plusieurs groupes détachés : ils ne doivent plus se séparer
+			groups = [face.assigned_group for face in faces if face.assigned_group is not None]
+			if not groups:
+				return
+			name, group = None, min(groups)
+		changed = [face for face in faces if (face.assigned_name, face.assigned_group) != (name, group)]
+		for face in changed:
+			face.assigned_name, face.assigned_group = name, group
+		self.remember_faces(changed)
+
+	def next_group_id(self) -> int:
+		"""Donne un numéro de groupe détaché encore inutilisé, en base comme en mémoire.
+
+		La mémoire compte aussi : un groupe dont l'enregistrement aurait échoué ne doit pas partager son numéro avec le suivant, sinon les deux groupes seraient réunis au prochain regroupement.
+
+		Returns:
+			int: Numéro du nouveau groupe.
+		"""
+		in_memory = max((face.assigned_group for face in self.library.faces if face.assigned_group is not None), default = 0)
+		try:
+			stored = self.database.new_group_id()
+		except Exception:
+			stored = 1
+		return max(stored, in_memory + 1)
+
 	# ---------- Actions sur les personnes et les visages ----------
 
 	def known_names(self) -> list[str]:
@@ -3920,6 +4076,7 @@ class FaceTaggerApp(tk.Tk):
 		)
 		if dialog.result:
 			merged = self.library.rename(person, dialog.result)
+			self.remember_person(merged)
 			self.log(f"✍️ « {merged.name} » : {len(merged.faces)} visage{'s' if len(merged.faces) > 1 else ''}")
 			self.refresh_persons(select = [merged.identifier])
 
@@ -3938,6 +4095,7 @@ class FaceTaggerApp(tk.Tk):
 		):
 			return
 		merged = self.library.merge(persons)
+		self.remember_person(merged)
 		self.log(f"🔗 {len(persons)} groupes fusionnés en « {merged.display_name} »")
 		self.refresh_persons(select = [merged.identifier])
 
@@ -4028,6 +4186,9 @@ class FaceTaggerApp(tk.Tk):
 			return
 		for face in faces:
 			self.library.move_face(face, target)
+			# Choix mémorisé : au redémarrage, le visage revient dans cette personne, quelles que soient ressemblance et étiquette
+			face.assigned_name, face.assigned_group = target.name, None
+		self.remember_faces(faces)
 		self.log(f"↪️ {count} visage{'s' if count > 1 else ''} déplacé{'s' if count > 1 else ''} vers « {target.display_name} »")
 		self.after_faces_changed(origin, fallback = target)
 
@@ -4037,8 +4198,12 @@ class FaceTaggerApp(tk.Tk):
 		if not faces:
 			return
 		person = self.library.new_person()
+		group = self.next_group_id()
 		for face in faces:
 			self.library.move_face(face, person)
+			# Choix mémorisé : au redémarrage, ces visages restent ensemble, à l'écart de leur ancienne personne
+			face.assigned_name, face.assigned_group = None, group
+		self.remember_faces(faces)
 		self.log(f"✂️ {len(faces)} visage{'s' if len(faces) > 1 else ''} détaché{'s' if len(faces) > 1 else ''} dans « {person.display_name} »")
 		self.after_faces_changed(person)
 
@@ -4439,10 +4604,14 @@ class FaceTaggerApp(tk.Tk):
 		for face in faces:
 			removals.setdefault(face.photo, []).append((name, face))
 		detached = self.library.new_person()
+		group = self.next_group_id()
 		for face in faces:
+			# Choix mémorisé : sans lui, un nouveau regroupement pourrait les ramener dans la personne par ressemblance
+			face.assigned_name, face.assigned_group = None, group
 			# Sans cela, un nouveau regroupement rattacherait le visage à son ancien nom (lu à l'analyse)
 			face.label = None
 			self.library.move_face(face, detached)
+		self.remember_faces(faces)
 		self.log(f"🧹 {count} visage{'s' if count > 1 else ''} retiré{'s' if count > 1 else ''} de « {name} » et détaché{'s' if count > 1 else ''} dans « {detached.display_name} »")
 		self.after_faces_changed(person, fallback = detached)
 		# Les cases sont lues ici, dans le thread de l'interface : le thread de travail ne touche jamais Tk

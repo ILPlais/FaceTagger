@@ -6,6 +6,7 @@ Elle mémorise, pour chaque photo :
 	- sa « signature » (date de modification + taille) : si elle change, tout est recalculé ;
 	- les visages détectés (position, empreinte numérique, vignette JPEG) ;
 	- les étiquettes lues par ExifTool (régions, PersonInImage, mots-clés) ;
+	- les choix manuels de l'utilisateur sur les visages (déplacés vers une personne nommée, détachés dans un nouveau groupe), repris à chaque regroupement ;
 	- l'historique des modifications faites par l'application (noms écrits, vérification, fichier de sauvegarde *_original) et leur éventuelle restauration.
 
 Les analyses et lectures d'étiquettes déjà faites ne sont ainsi jamais refaites tant que la photo n'a pas changé. Chaque thread utilise sa propre connexion (SQLite en mode WAL).
@@ -22,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
-SCHEMA_VERSION: int = 1
+SCHEMA_VERSION: int = 2            # 2 : ajout de la table « assignments » (choix manuels sur les visages)
 THUMBNAIL_CACHE_SIZE: int = 3000   # Nombre de vignettes JPEG gardées en mémoire (cache LRU)
 QUERY_CHUNK: int = 500             # Taille des lots pour les requêtes « IN (…) »
 
@@ -67,6 +68,21 @@ CREATE TABLE IF NOT EXISTS modifications (
 	restored_at TEXT
 );
 CREATE INDEX IF NOT EXISTS modifications_photo ON modifications(photo);
+
+-- Choix manuels sur les visages : déplacé vers une personne nommée (name) ou détaché dans un groupe sans nom (group_id).
+-- La position est gardée pour retrouver le visage quand sa photo est ré-analysée (son identifiant change alors).
+CREATE TABLE IF NOT EXISTS assignments (
+	face_id INTEGER PRIMARY KEY,
+	photo TEXT NOT NULL,
+	x REAL NOT NULL,
+	y REAL NOT NULL,
+	w REAL NOT NULL,
+	h REAL NOT NULL,
+	name TEXT,
+	group_id INTEGER,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS assignments_photo ON assignments(photo);
 """
 
 
@@ -94,7 +110,7 @@ class Database:
 	def __init__(self, path: Path | str) -> None:
 		"""Ouvre (ou crée) la base et vérifie la version de son schéma.
 
-		Le dossier de la base est créé au besoin, puis les tables manquantes.
+		Le dossier de la base est créé au besoin, puis les tables manquantes : une base d'un schéma plus ancien reçoit ainsi les nouvelles tables, et sa version est mise à jour.
 
 		Args:
 			path (Path | str): Chemin du fichier SQLite.
@@ -113,6 +129,10 @@ class Database:
 			self.set_meta("schema_version", str(SCHEMA_VERSION))
 		elif int(version) > SCHEMA_VERSION:
 			raise RuntimeError(f"La base {self.path} a été créée par une version plus récente de Face Tagger.")
+		elif int(version) < SCHEMA_VERSION:
+			# Migration 1 → 2 : la table « assignments » vient d'être créée par le script ci-dessus (CREATE TABLE IF NOT EXISTS),
+			# les autres tables sont inchangées. Il ne reste qu'à noter la nouvelle version.
+			self.set_meta("schema_version", str(SCHEMA_VERSION))
 
 	# ---------- Connexion ----------
 
@@ -345,7 +365,7 @@ class Database:
 		) -> None:
 		"""Reporte dans la base le renommage d'une photo (par `fix_extensions.py`, quand son extension ne correspondait pas à son format).
 
-		La photo garde ses visages, ses étiquettes mémorisées et son historique : seul leur chemin change. Sa signature n'est pas touchée, car un renommage conserve la date de modification et la taille du fichier : la photo ne sera donc ni ré-analysée ni relue à la prochaine analyse. Le chemin « `SourceFile` » de l'entrée JSON d'ExifTool est corrigé lui aussi. Tout se fait dans une seule transaction : en cas d'erreur, la base reste inchangée.
+		La photo garde ses visages, leurs choix manuels, ses étiquettes mémorisées et son historique : seul leur chemin change. Sa signature n'est pas touchée, car un renommage conserve la date de modification et la taille du fichier : la photo ne sera donc ni ré-analysée ni relue à la prochaine analyse. Le chemin « `SourceFile` » de l'entrée JSON d'ExifTool est corrigé lui aussi. Tout se fait dans une seule transaction : en cas d'erreur, la base reste inchangée.
 
 		Args:
 			old_path (str): Ancien chemin de la photo, tel qu'il est enregistré dans la base.
@@ -371,9 +391,79 @@ class Database:
 					tags_json = json.dumps(entry, ensure_ascii = False)
 			connection.execute("UPDATE photos SET path = ?, tags_json = ? WHERE path = ?", (new_path, tags_json, old_path))
 			connection.execute("UPDATE faces SET photo = ? WHERE photo = ?", (new_path, old_path))
+			connection.execute("UPDATE assignments SET photo = ? WHERE photo = ?", (new_path, old_path))
 			connection.execute(f"UPDATE modifications SET photo = ? WHERE photo {match}", (new_path, old_path))
 			if old_backup is not None and new_backup is not None:
 				connection.execute(f"UPDATE modifications SET backup_path = ? WHERE backup_path {match}", (new_backup, old_backup))
+
+	# ---------- Choix manuels sur les visages ----------
+
+	def assignments(self, photos: Iterable[str]) -> list[tuple]:
+		"""Lit les choix manuels mémorisés pour les visages des photos données.
+
+		Args:
+			photos (Iterable[str]): Chemins des photos.
+
+		Returns:
+			list[tuple]: Un tuple par visage : identifiant du visage (`int`, qui n'existe peut-être plus si la photo a été ré-analysée depuis), photo (`str`), x, y, largeur et hauteur (`float`, normalisés), nom de la personne (`Optional[str]`) et numéro du groupe détaché (`Optional[int]`).
+		"""
+		photos = list(photos)
+		result: list[tuple] = []
+		for start in range(0, len(photos), QUERY_CHUNK):
+			chunk = photos[start:start + QUERY_CHUNK]
+			marks = ",".join("?" * len(chunk))
+			result += self.connection.execute(
+				f"SELECT face_id, photo, x, y, w, h, name, group_id FROM assignments WHERE photo IN ({marks}) ORDER BY face_id",
+				chunk,
+			).fetchall()
+		return result
+
+	def store_assignments(self, entries: list[tuple[int, str, tuple, Optional[str], Optional[int]]]) -> None:
+		"""Mémorise les choix manuels de visages, en remplaçant ceux qu'ils avaient déjà.
+
+		Un visage sans nom ni groupe perd son choix manuel : il sera de nouveau regroupé par ressemblance.
+
+		Args:
+			entries (list[tuple[int, str, tuple, Optional[str], Optional[int]]]): Pour chaque visage : son identifiant, sa photo, sa position (x, y, largeur, hauteur normalisés), le nom de la personne vers laquelle il a été déplacé (ou `None`) et le numéro de son groupe détaché (ou `None`).
+		"""
+		now = utc_now()
+		with self.connection as connection:
+			connection.executemany(
+				"DELETE FROM assignments WHERE face_id = ?",
+				[(face_id,) for face_id, _, _, name, group in entries if name is None and group is None],
+			)
+			connection.executemany(
+				"""
+				INSERT INTO assignments(face_id, photo, x, y, w, h, name, group_id, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(face_id) DO UPDATE SET
+					photo = excluded.photo, x = excluded.x, y = excluded.y, w = excluded.w, h = excluded.h,
+					name = excluded.name, group_id = excluded.group_id, updated_at = excluded.updated_at
+				""",
+				[
+					(face_id, photo, *box, name, group, now)
+					for face_id, photo, box, name, group in entries if name is not None or group is not None
+				],
+			)
+
+	def rebind_assignments(self, changes: list[tuple[int, int, tuple]]) -> None:
+		"""Rattache des choix manuels aux nouveaux identifiants de leurs visages, après la ré-analyse de leur photo.
+
+		Args:
+			changes (list[tuple[int, int, tuple]]): Pour chaque choix : l'ancien identifiant du visage, le nouveau, et la nouvelle position (x, y, largeur, hauteur normalisés).
+		"""
+		with self.connection as connection:
+			connection.executemany(
+				"UPDATE assignments SET face_id = ?, x = ?, y = ?, w = ?, h = ? WHERE face_id = ?",
+				[(new_id, *box, old_id) for old_id, new_id, box in changes],
+			)
+
+	def new_group_id(self) -> int:
+		"""Donne un numéro de groupe détaché encore inutilisé.
+
+		Returns:
+			int: Numéro supérieur à tous ceux de la table « `assignments` ».
+		"""
+		return int(self.connection.execute("SELECT COALESCE(MAX(group_id), 0) + 1 FROM assignments").fetchone()[0])
 
 	# ---------- Historique des modifications ----------
 

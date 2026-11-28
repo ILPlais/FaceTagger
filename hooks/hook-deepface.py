@@ -1,16 +1,8 @@
-"""Hook PyInstaller pour DeepFace : modules chargés par leur nom et métadonnées des paquets.
+"""Hook PyInstaller pour DeepFace : modules chargés par leur nom et métadonnées des paquets.
 
-PyInstaller l'utilise grâce à l'option `--additional-hooks-dir hooks` (workflow
-GitHub Actions) ou à `hookspath = ["hooks"]` (`face_tagger.spec` local). Il
-remplace les options `--collect-submodules deepface.models`,
-`--collect-submodules deepface.modules` et `--recursive-copy-metadata deepface`.
+PyInstaller l'utilise grâce à l'option `--additional-hooks-dir hooks` (workflow GitHub Actions) ou à `hookspath = ["hooks"]` (`face_tagger.spec` local). Il remplace les options `--collect-submodules deepface.models`, `--collect-submodules deepface.modules` et `--recursive-copy-metadata deepface`.
 
-Pourquoi ne pas garder `--recursive-copy-metadata deepface` : DeepFace déclare
-une dépendance à `onnxruntime`. Sous Windows x86_64, ce paquet est remplacé par
-`onnxruntime-directml` (même module `onnxruntime`, autre nom de distribution) :
-les métadonnées de `onnxruntime` n'existent plus, et la copie récursive de
-PyInstaller s'arrête sur `PackageNotFoundError`. Ce hook parcourt les mêmes
-dépendances, mais ignore celles qui ne sont pas installées.
+Pourquoi ne pas garder `--recursive-copy-metadata deepface` : DeepFace déclare  ne dépendance à `onnxruntime`. Sous Windows x86_64, ce paquet est remplacé par `onnxruntime-directml` (même module `onnxruntime`, autre nom de distribution) : les métadonnées de `onnxruntime` n'existent plus, et la copie récursive de PyInstaller s'arrête sur `PackageNotFoundError`. Ce hook parcourt les mêmes dépendances, mais ignore celles qui ne sont pas installées.
 
 Example:
 	pyinstaller --onefile --additional-hooks-dir hooks face_tagger.py
@@ -32,10 +24,7 @@ logger: logging.Logger = pyinstaller_log.getLogger(__name__)
 def installed_dependencies(root: str) -> list[str]:
 	"""Liste une distribution et, récursivement, ses dépendances installées.
 
-	Seules les dépendances obligatoires sont suivies : les marqueurs sont
-	évalués pour la plateforme courante, sans « extra » (même règle que
-	`copy_metadata(…, recursive = True)` de PyInstaller). Une dépendance
-	absente est signalée puis ignorée au lieu d'arrêter la compilation.
+	Seules les dépendances obligatoires sont suivies : les marqueurs sont 	évalués pour la plateforme courante, sans « extra » (même règle que 	`copy_metadata(…, recursive = True)` de PyInstaller). Une dépendance 	absente est signalée puis ignorée au lieu d'arrêter la compilation.
 
 	Args:
 		root (str): Nom de la distribution de départ (`deepface`).
@@ -56,7 +45,7 @@ def installed_dependencies(root: str) -> list[str]:
 			distribution: metadata.Distribution = metadata.distribution(name)
 		except metadata.PackageNotFoundError:
 			# Cas attendu : « onnxruntime » remplacé par « onnxruntime-directml ».
-			logger.warning("⚠️ Dépendance « %s » non installée : métadonnées ignorées", name)
+			logger.warning("⚠️ Dépendance « %s » non installée : métadonnées ignorées", name)
 			continue
 		found.append(name)
 		for line in distribution.requires or []:
